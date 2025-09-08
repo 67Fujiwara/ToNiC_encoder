@@ -1,0 +1,197 @@
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ILI9341.h>
+#include <math.h>
+// #include <XPT2046_Touchscreen.h>
+
+#define TFT_CS   10
+#define TFT_DC   9
+#define TFT_RST  8
+#define ENC_CW   2    //A相
+#define ENC_CCW  3    //B相
+#define ENC_REF  4    //Z相
+#define Volume   A0   //信号強度
+
+Adafruit_ILI9341 tft(TFT_CS, TFT_DC, TFT_RST);
+
+//グローバル変数
+struct Point{ int16_t x; int16_t y; };
+const Point TEXT_POS = {100, 110};
+const uint16_t BG = ILI9341_BLACK;
+uint16_t FG  = ILI9341_WHITE;
+const uint8_t TEXT_SIZE = 3;
+const Point CIRCLE_CENTER = {125, 120};    //ｻｰｸﾙｾﾝﾀｰ
+const uint8_t CIRCLE_R = 80;    //ｻｰｸﾙ半径
+const int DEAD_BAND = 15;    //0..1023のうち最小変化量。大きくするとﾁﾗつき減
+const uint16_t UPDATE_MS = 40;    //最短更新間隔(ms)
+const uint16_t VOLTAGE_RESOLUTION = 719;   //電圧分解能
+const int ENC_RESOLUTION = 19;   //ｴﾝｺｰﾀﾞｰ分解能
+int lastShown = -1;   //前回表示した値
+unsigned long lastUpdate = 0;   //前回更新時刻 
+volatile int previous_cw;  
+volatile int previous_ccw; 
+volatile long enc_pos = 0;
+volatile uint8_t lastAB = 0; 
+bool is_move_cw = false;   //cwを検出していない時はfalse
+bool is_move_ccw = false;    //ccwを検出していない時はfalse
+
+
+
+//直前に描いた数字のﾊﾞｳﾝﾃﾞｨﾝｸﾞﾎﾞｯｸｽを覚えておく
+int lastValue = -1;
+int16_t lastBx = 0, lastBy = 0;
+uint16_t lastBw = 0, lastBh = 0;
+
+//文字列の描画と更新
+void draw_Value(Point pos, uint16_t color_fg, uint16_t color_bg, uint8_t tsize, int value, const char* suffix){
+  char buf[16];    //表示文字列を作成
+  
+  if (suffix) snprintf(buf, sizeof(buf), "%d%s", value, suffix);
+  else snprintf(buf, sizeof(buf), "%d", value);
+
+  //前回の表示領域だけを背景色で消す
+  if (lastBw && lastBh){
+    tft.fillRect(lastBx, lastBy, lastBw, lastBh, color_bg);
+  }
+
+  //今回描く文字列のﾊﾞｳﾝﾃﾞｨﾝｸﾞﾎﾞｯｸｽを計算
+  int16_t bx, by;
+  uint16_t bw, bh;
+  tft.setTextSize(tsize);
+  tft.getTextBounds(buf, pos.x, pos.y, &bx, &by, &bw, &bh);
+
+  //文字描画(背景は抜き。領域は上で消しているのでok)
+  tft.setCursor(pos.x, pos.y);
+  tft.setTextColor(color_fg);
+  tft.print(buf);
+
+  //次回消すために記録
+  lastBx = bx; lastBy = by; lastBw = bw; lastBh = bh;
+}
+void  draw_circle(Point cpos, uint8_t r, uint16_t color){
+  tft.drawCircle(cpos.x, cpos.y, r, color);
+}
+
+void drawDashedCircle(Point cpos, uint8_t r, uint16_t color, int dashLenght, int gapLenght){
+  //tft.drawCircle(cpos.x, cpos.y, r, color);
+  const int steps = 360;    //分割数(大きいほど滑らか)
+  for (int i = 0; i < steps; i++){
+    //dashLenght個ｽﾃｯﾌﾟを描きgapLenght個飛ばす
+    if (i % (dashLenght + gapLenght) < dashLenght){
+      float theta = (2.0f * M_PI * i) / steps;
+      int16_t x = cpos.x + r * cos(theta);
+      int16_t y = cpos.y + r * sin(theta);
+      tft.drawPixel(x, y, color);
+    }
+  }
+}
+  //信号強度80%以上：青　60%以上；それ以外；赤
+uint16_t text_color(uint16_t pct){
+  if (pct >= 80){ return ILI9341_BLUE; }
+  else if (pct >= 60){ return ILI9341_GREEN; }
+  else { return ILI9341_RED; }
+}
+
+void dial_down(){
+  //enc_count--;
+  Serial.print("ccw:");
+  Serial.println(enc_pos);
+}
+void dial_up(){
+  //enc_count++;
+  Serial.print("cw :");
+  Serial.println(enc_pos);
+}
+
+inline void readAB_StepISR(){
+  uint8_t a = (uint8_t)digitalRead(ENC_CW);
+  uint8_t b = (uint8_t)digitalRead(ENC_CCW);
+  uint8_t ab = (a << 1) | b;    //abは00, 01, 10, 11のいずれか
+
+  uint8_t key = (lastAB << 2) | ab;
+  switch (key){
+    case 0b0001: case 0b0111: case 0b1110: case 0b1000:   //00->01->11->10->00 を +1
+    enc_pos++; break;
+    case 0b0010: case 0b1011: case 0b1101: case 0b0100:   //00->10->11->01->00 を -1
+      enc_pos--; break;
+    default:
+      //不正遷移(ﾉｲｽﾞ/取りこぼし)は無視
+      break;
+  }
+  lastAB = ab;    //今回を前回に保存
+}
+
+void setup() {
+  Serial.begin(9600);
+  pinMode(Volume, INPUT);
+  pinMode(ENC_CW, INPUT);
+  pinMode(ENC_CCW, INPUT);
+  pinMode(ENC_REF, INPUT);
+  tft.begin();
+  tft.setRotation(1);
+  tft.fillScreen(BG);
+  tft.setTextColor(ILI9341_BLUE);
+  tft.setTextSize(TEXT_SIZE);
+  tft.setCursor(10, 100);
+  tft.println("Hellow");
+  tft.setCursor(100, 60);
+  tft.println("BLUE Team!!");
+  delay(100);
+  tft.fillScreen(ILI9341_BLACK);
+  draw_circle(CIRCLE_CENTER, CIRCLE_R, ILI9341_WHITE);    //100%の円
+  drawDashedCircle(CIRCLE_CENTER, CIRCLE_R + 10, ILI9341_DARKGREY, 10, 5);   //+80%の円
+  drawDashedCircle(CIRCLE_CENTER, CIRCLE_R - 10, ILI9341_DARKGREY, 15, 5);   //-80%の円
+  drawDashedCircle(CIRCLE_CENTER, CIRCLE_R + 20, ILI9341_DARKGREY, 2, 5);   //+60%の円
+  drawDashedCircle(CIRCLE_CENTER, CIRCLE_R - 20, ILI9341_DARKGREY, 3, 5);   //-60%の円
+}
+
+void loop() {
+  int vol = analogRead(Volume);
+  static float volf = vol;   //初期化
+  volf += 0.2f * (vol - volf);    //a=0.2 の一次遅れ
+  int vols = (int)(volf + 0.5f);    //丸め
+  uint16_t pct = vols * 100 / VOLTAGE_RESOLUTION;
+  uint16_t FG = text_color(pct);
+
+  unsigned long now = millis();   //起動開始から経過したミリ秒を測定
+
+    //しきい値と最短更新間隔を満たしたら描く
+  if (abs(pct - lastShown) >= DEAD_BAND && (now - lastUpdate) >= UPDATE_MS){
+    draw_Value(TEXT_POS, FG, BG, TEXT_SIZE, pct, "%");
+    lastShown = pct;
+    lastUpdate = now;
+  }
+    //値が変わった時だけ描画(ﾉｲｽﾞでﾁﾗつくなら閾値を広げる)
+  if (pct != lastValue){
+    draw_Value(TEXT_POS, FG, BG, TEXT_SIZE, pct, "%");
+    lastShown = pct;
+    lastUpdate = now;
+  }
+
+    //ｴﾝｺｰﾀﾞｰｶｳﾝﾄ
+  volatile int enc_cw_now = digitalRead(ENC_CW);
+  volatile int enc_ccw_now = digitalRead(ENC_CCW);
+
+   //ｴﾝｺｰﾀﾞｰcw方向に回転
+  if (enc_cw_now != previous_cw){
+    if (is_move_ccw){
+      dial_down(); 
+      is_move_ccw = false;
+    }
+    else {is_move_cw = true;}
+  }
+  previous_cw = enc_cw_now;
+  
+    //ｴﾝｺｰﾀﾞｰccw方向に回転
+  if (enc_ccw_now != previous_ccw){
+    if (is_move_cw){
+      dial_up();
+      is_move_cw = false;
+    }
+    else {is_move_ccw = true;}
+    previous_ccw = enc_ccw_now;
+  }
+
+  delay(0);
+}
+

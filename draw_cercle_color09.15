@@ -1,0 +1,205 @@
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ILI9341.h>
+#include <math.h>
+
+#define TFT_CS   10
+#define TFT_DC   9
+#define TFT_RST  8
+#define ENC_CW   2    // A相（割り込み）
+#define ENC_CCW  3    // B相（割り込み)
+#define ENC_REF  4    // Z相（原点）
+#define Volume   A0   // 信号強度(0..VOLTAGE_RESOLUTION)
+
+Adafruit_ILI9341 tft(TFT_CS, TFT_DC, TFT_RST);
+
+// ========= 画面レイアウト =========
+struct Point{ int16_t x; int16_t y; };
+const Point CIRCLE_CENTER = {125, 120};
+const uint8_t CIRCLE_R = 80;
+
+const uint16_t BG = ILI9341_BLACK;
+const uint8_t  TEXT_SIZE = 2;
+const Point    TEXT_POS  = {250, 120};
+
+const int DEAD_BAND = 3;                 // %の最小変化量
+const uint16_t UPDATE_MS = 40;
+const uint16_t VOLTAGE_RESOLUTION = 719; // あなたの実機前提
+
+// ========= エンコーダ設定 =========
+// ENC_RESOLUTION は「A相(またはB相)のパルス数/1回転」を想定
+// ×4逓倍で使うので COUNTS_PER_REV = ENC_RESOLUTION * 4
+const int ENC_RESOLUTION = 47;                 // ←必要なら実機値に変更
+const long COUNTS_PER_REV = (long)ENC_RESOLUTION * 4;
+
+// ========= 共有状態 =========
+volatile long enc_pos = 0;        // ×4逓倍カウント
+volatile uint8_t lastAB = 0;      // A/Bの前回2bit
+
+int lastShown = -1;
+unsigned long lastUpdate = 0;
+int16_t lastBx=0, lastBy=0; uint16_t lastBw=0, lastBh=0;
+
+// 角度ステップの重複描画を避ける（1度単位）
+int lastPlottedDeg = -1;
+
+// ========= ユーティリティ =========
+uint16_t text_color(uint16_t pct){
+  if      (pct >= 80) return ILI9341_BLUE;
+  else if (pct >= 60) return ILI9341_GREEN;
+  else                return ILI9341_RED;
+}
+
+void draw_Value(Point pos, uint16_t fg, uint16_t bg, uint8_t tsize, int value, const char* suffix){
+  char buf[16];
+  if (suffix) snprintf(buf, sizeof(buf), "%d%s", value, suffix);
+  else        snprintf(buf, sizeof(buf), "%d", value);
+
+  if (lastBw && lastBh) tft.fillRect(lastBx, lastBy, lastBw, lastBh, bg);
+
+  int16_t bx, by; uint16_t bw, bh;
+  tft.setTextSize(tsize);
+  tft.getTextBounds(buf, pos.x, pos.y, &bx, &by, &bw, &bh);
+  tft.setCursor(pos.x, pos.y);
+  tft.setTextColor(fg);
+  tft.print(buf);
+  lastBx = bx; lastBy = by; lastBw = bw; lastBh = bh;
+}
+
+void draw_circle(Point cpos, uint8_t r, uint16_t color){ tft.drawCircle(cpos.x, cpos.y, r, color); }
+
+void drawDashedCircle(Point cpos, uint8_t r, uint16_t color, int dashLen, int gapLen){
+  const int steps = 360;
+  for (int i = 0; i < steps; i++){
+    if (i % (dashLen + gapLen) < dashLen){
+      float th = (2.0f * M_PI * i) / steps;
+      int16_t x = cpos.x + (int16_t)roundf(r * cosf(th));
+      int16_t y = cpos.y + (int16_t)roundf(r * sinf(th));
+      tft.drawPixel(x, y, color);
+    }
+  }
+}
+
+// 極座標点プロット（角度deg, 半径r, 色c）
+void plotPolarPoint(int deg, float r, uint16_t c){
+  float th = deg * (M_PI / 180.0f);
+  int16_t x = CIRCLE_CENTER.x + (int16_t)roundf(r * cosf(th));
+  int16_t y = CIRCLE_CENTER.y + (int16_t)roundf(r * sinf(th));
+  // 見やすく小さな点を打つ
+  //tft.drawPixel(x, y, c);
+  // 太らせたいなら 
+  tft.fillCircle(x, y, 1, c);
+}
+
+void drawPolarGrid(){
+  tft.fillScreen(BG);
+  // 100%の円
+  draw_circle(CIRCLE_CENTER, CIRCLE_R, ILI9341_WHITE);
+  // 80%: 破線（内外）
+  //drawDashedCircle(CIRCLE_CENTER, CIRCLE_R + 20, ILI9341_DARKGREY, 10, 5);
+  drawDashedCircle(CIRCLE_CENTER, CIRCLE_R - 18, ILI9341_DARKGREY, 15, 5);
+  // 60%: 破線（内外）
+  //drawDashedCircle(CIRCLE_CENTER, CIRCLE_R + 40, ILI9341_DARKGREY, 2, 5);
+  drawDashedCircle(CIRCLE_CENTER, CIRCLE_R - 32, ILI9341_DARKGREY, 3, 5);
+
+  // ラベル
+  // tft.setTextSize(1);
+  // tft.setTextColor(ILI9341_LIGHTGREY);
+  // tft.setCursor(10, CIRCLE_CENTER.y - CIRCLE_R - 12); tft.print("100%");
+  // tft.setCursor(10, CIRCLE_CENTER.y - (int)(0.8f*CIRCLE_R) - 12); tft.print("80%");
+  // tft.setCursor(10, CIRCLE_CENTER.y - (int)(0.6f*CIRCLE_R) - 12); tft.print("60%");
+}
+
+// ========= 割り込み（Aのエッジだけ） =========
+// Aのエッジごとに A/B を同時読みして遷移判定（×4逓倍）
+static inline void ISR_AB(){
+  // 超短いグリッチ抑制（必要に応じて調整）
+  static uint32_t last_us = 0;
+  uint32_t now = micros();
+  if (now - last_us < 15) { last_us = now; return; } // 15us未満は無視
+  last_us = now;
+
+  uint8_t a = (uint8_t)digitalRead(ENC_CW);
+  uint8_t b = (uint8_t)digitalRead(ENC_CCW);
+  uint8_t ab = (a << 1) | b;
+
+  uint8_t key = (lastAB << 2) | ab;
+  switch (key){
+    // 正回転 (+1)
+    case 0b0001: case 0b0111: case 0b1110: case 0b1000: enc_pos++; break;
+    // 逆回転 (-1)
+    case 0b0010: case 0b1011: case 0b1101: case 0b0100: enc_pos--; break;
+    default: break; // 不正遷移は無視
+  }
+  lastAB = ab;
+}
+
+// Zパルスで画面クリア（任意）
+void ISR_Z(){
+  drawPolarGrid();
+  lastPlottedDeg = -1;
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  pinMode(Volume, INPUT);
+  pinMode(ENC_CW, INPUT);
+  pinMode(ENC_CCW, INPUT);
+  pinMode(ENC_REF, INPUT);
+
+  tft.begin();
+  tft.setRotation(1);
+  drawPolarGrid();
+
+  // 初期AB状態取得 → 割り込み開始
+  uint8_t a0 = (uint8_t)digitalRead(ENC_CW);
+  uint8_t b0 = (uint8_t)digitalRead(ENC_CCW);
+  lastAB = (a0 << 1) | b0;
+
+  attachInterrupt(digitalPinToInterrupt(ENC_CW), ISR_AB, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENC_CCW), ISR_AB, CHANGE);
+  attachInterrupt(digitalPinToInterrupt(ENC_REF), ISR_Z, RISING); // Zでクリア（好みで）
+}
+
+void loop() {
+  // 信号強度を平滑 → %化
+  int vol = analogRead(Volume);
+  static float volf = vol;
+  volf += 0.2f * (vol - volf);
+  int vols = (int)(volf + 0.5f);
+  uint16_t pct = (uint16_t)(vols * 100 / VOLTAGE_RESOLUTION);
+  if (pct > 100) pct = 100; // 念のためクリップ
+
+  // %のテキスト表示（負荷低減のためデッドバンド＋間引き）
+  unsigned long now = millis();
+  if ((lastShown < 0) ||
+      (abs((int)pct - lastShown) >= DEAD_BAND && (now - lastUpdate) >= UPDATE_MS)) {
+    draw_Value(TEXT_POS, text_color(pct), BG, TEXT_SIZE, pct, "%");
+    lastShown = pct;
+    lastUpdate = now;
+  }
+
+  // 角度スナップショット（原子的に読む）
+  noInterrupts();
+  long pos = enc_pos;
+  interrupts();
+
+  // 角度[deg]（0..359）にマップ
+  long mod = pos % COUNTS_PER_REV;
+  if (mod < 0) mod += COUNTS_PER_REV;
+  int deg = (int)((mod * 360L) / COUNTS_PER_REV);
+
+  // 角度が進んだときだけ点を打つ（過描画抑制）
+  if (deg != lastPlottedDeg){
+    float r = (float)CIRCLE_R * (float)pct / 100.0f; // 半径（%→px）
+    uint16_t col = text_color(pct);
+    plotPolarPoint(deg, r, col);
+    lastPlottedDeg = deg;
+  }
+
+  // デバッグ（お好みで）
+  // static unsigned long t0=0; if (now - t0 >= 200) { t0=now; Serial.println(pos); }
+
+  delay(0);
+}
